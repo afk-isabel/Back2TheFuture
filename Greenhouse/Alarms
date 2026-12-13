@@ -1,0 +1,136 @@
+// ============================================================================
+//  Alarms  (flowchart page 7)
+//
+//  - Monitored values must stay inside their limits. An alarm fires after
+//    ALARM_DEBOUNCE consecutive NEW sensor readings outside the limits
+//    (checkAlarms runs every 0.5 s but sensors update every 2 s, so a plain
+//    "3 calls" counter would count the same stale value several times).
+//  - Alarms are latched. They clear when the value is normal AND the GUI
+//    sent ACK. Event alarms (axis, pump, ...) clear on ACK alone.
+//  - CRITICAL: state = ALARM (pumps, motors, heaters off).
+//    WARNING:  message only, system keeps running.
+//  - No buzzer any more: the GUI shows the alert, LEDs show the status.
+// ============================================================================
+
+static const char* const ALARM_NAMES[AL_COUNT] = {
+  "SENSOR_FAULT", "SENSOR_WARN", "TEMP_LOW", "TEMP_HIGH", "HUMIDITY_HIGH", "TECH_TEMP",
+  "WATER_LOW", "MIX_EMPTY", "PUMP_FAULT", "POT_NOT_RESPONDING", "AXIS_FAULT", "SHADE_FAULT"
+};
+
+static const Severity ALARM_SEVERITY[AL_COUNT] = {
+  SEV_CRITICAL,  // SENSOR_FAULT
+  SEV_WARNING,   // SENSOR_WARN
+  SEV_WARNING,   // TEMP_LOW  (heating must keep running, so NOT critical)
+  SEV_CRITICAL,  // TEMP_HIGH
+  SEV_WARNING,   // HUMIDITY_HIGH
+  SEV_WARNING,   // TECH_TEMP
+  SEV_WARNING,   // WATER_LOW
+  SEV_WARNING,   // MIX_EMPTY
+  SEV_CRITICAL,  // PUMP_FAULT
+  SEV_WARNING,   // POT_NOT_RESPONDING
+  SEV_CRITICAL,  // AXIS_FAULT
+  SEV_WARNING    // SHADE_FAULT
+};
+
+static Monitor monitors[] = {
+  { &vGhOk,    0.5f,         1.5f,         AL_SENSOR_FAULT,  0 },
+  { &vAuxOk,   0.5f,         1.5f,         AL_SENSOR_WARN,   0 },
+  { &tempGh,   T_LOW_ALARM,  NO_LIMIT_HI,  AL_TEMP_LOW,      0 },
+  { &tempGh,   NO_LIMIT_LO,  T_HIGH_ALARM, AL_TEMP_HIGH,     0 },
+  { &rhGh,     NO_LIMIT_LO,  RH_ALARM,     AL_HUMIDITY_HIGH, 0 },
+  { &tempTech, NO_LIMIT_LO,  T_TECH_MAX,   AL_TECH_TEMP,     0 },
+  { &vWater,   0.5f,         1.5f,         AL_WATER_LOW,     0 }
+};
+static const uint8_t NUM_MONITORS = sizeof(monitors) / sizeof(monitors[0]);
+
+static unsigned long alarmSeqSeen = 0;
+
+bool alarmActive(AlarmCode code) {
+  return (alarmMask & (1u << code)) != 0;
+}
+
+bool criticalActive() {
+  for (uint8_t c = 0; c < AL_COUNT; c++)
+    if (alarmActive((AlarmCode)c) && ALARM_SEVERITY[c] == SEV_CRITICAL) return true;
+  return false;
+}
+
+bool warningActive() {
+  for (uint8_t c = 0; c < AL_COUNT; c++)
+    if (alarmActive((AlarmCode)c) && ALARM_SEVERITY[c] == SEV_WARNING) return true;
+  return false;
+}
+
+static bool isMonitored(AlarmCode code) {
+  for (uint8_t i = 0; i < NUM_MONITORS; i++)
+    if (monitors[i].code == code) return true;
+  return false;
+}
+
+static void clearAlarm(AlarmCode code) {
+  alarmMask &= ~(1u << code);
+  for (uint8_t i = 0; i < NUM_MONITORS; i++)
+    if (monitors[i].code == code) monitors[i].counter = 0;
+}
+
+// Everything that must stop when a critical alarm is entered
+void enterAlarm() {
+  sysState = S_ALARM;
+  serviceReset();
+  mixAbort();
+  returnPumpAbort();
+  motionAbort();
+}
+
+void triggerAlarm(AlarmCode code, float value) {
+  if (alarmActive(code)) return;            // already latched
+  alarmMask |= (1u << code);
+  sendAlarm(code, value);
+  if (ALARM_SEVERITY[code] == SEV_CRITICAL) enterAlarm();
+}
+
+const char* alarmName(AlarmCode code) {
+  return ALARM_NAMES[code];
+}
+
+void checkAlarms() {
+  bool newData = (sensorSeq != alarmSeqSeen);
+  alarmSeqSeen = sensorSeq;
+
+  for (uint8_t i = 0; i < NUM_MONITORS; i++) {
+    Monitor& m = monitors[i];
+    bool inLimits = (*m.value >= m.lo && *m.value <= m.hi);
+    if (!inLimits) {
+      if (newData && m.counter < 255) m.counter++;
+      if (m.counter >= ALARM_DEBOUNCE) triggerAlarm(m.code, *m.value);
+    } else {
+      m.counter = 0;
+      if (guiAck && alarmActive(m.code)) clearAlarm(m.code);   // normal + acknowledged
+    }
+  }
+
+  if (guiAck) {
+    for (uint8_t c = 0; c < AL_COUNT; c++)                      // event alarms: ACK is enough
+      if (!isMonitored((AlarmCode)c)) clearAlarm((AlarmCode)c);
+    guiAck = false;
+  }
+
+  // Leave ALARM once no critical alarm is left. The axes were stopped
+  // abruptly, so they must be homed again before the next move.
+  if (sysState == S_ALARM && !criticalActive()) {
+    motionAbort();
+    sysState = S_IDLE;
+  }
+}
+
+static void setLed(uint8_t pin, bool on) {
+  digitalWrite(pin, on ? LED_ON : !LED_ON);
+}
+
+void updateLeds() {
+  bool crit = criticalActive();
+  bool warn = warningActive();
+  setLed(PIN_LED_RED,    crit);
+  setLed(PIN_LED_ORANGE, warn && !crit);
+  setLed(PIN_LED_GREEN,  !crit && !warn);
+}
