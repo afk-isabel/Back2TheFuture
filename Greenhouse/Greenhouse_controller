@@ -1,0 +1,159 @@
+/*
+  Greenhouse controller - main loop and state machine  (flowchart page 1)
+
+  Structure
+    greenhouse_controller.ino  setup(), loop(), top-level state machine, output arbiter
+    config.h                   pins, calibration, setpoints   (check every <<< PLACEHOLDER!)
+    globals.h                  types, shared state, prototypes
+    Sensors.ino                readSensors(), selfTest()
+    Alarms.ino                 checkAlarms(), triggerAlarm(), LEDs        (page 7)
+    Climate.ino                controlClimate(), controlLight()           (page 6)
+    Motion.ino                 homing, moveTo/moveUpdate, shade           (pages 2, 3)
+    Watering.ino               servicePot, prepareMix, return pump        (pages 4, 5)
+    Comm.ino                   serial protocol to the Raspberry Pi
+
+  Rules
+    - Nothing blocks except homing (robot is standing still while it homes).
+    - Modules only decide what they WANT. applyOutputs() is the only place that
+      writes to the relay pins.
+
+  Library needed: "DHT sensor library" by Adafruit (+ "Adafruit Unified Sensor").
+*/
+
+#include <DHT.h>
+#include "globals.h"
+
+// ---------------------------------------------------------------------------
+//  Shared state
+// ---------------------------------------------------------------------------
+SysState sysState = S_IDLE;
+uint16_t alarmMask = 0;
+bool     guiAck = false;
+bool     photoperiodDay = false;      // set by the Pi ("DAY,1"); lamp stays off until then
+
+float tempGh = 20, rhGh = 50, tempTech = 20, rhTech = 50, tempOut = 10, rhOut = 50;
+int   luxPct = 50;
+int   soilPct[NUM_POTS];
+bool  soilOk[NUM_POTS];
+bool  ghOk = false, techOk = false, outOk = false, allSoilOk = false;
+float vGhOk = 1, vAuxOk = 1, vWater = 1;
+unsigned long sensorSeq = 0;
+
+bool heatReq = false, coolReq = false, heat1 = false, heat2 = false, lampOn = false;
+bool shadeWantClosed = false, shadeClosed = false;
+bool irrigPumpOn = false, returnPumpOn = false;
+MixState  mixState = MX_IDLE;
+MixSource mixSource = SRC_RAIN;
+Service   svc = { 0, 0, SV_NONE, 0, 0, 0 };
+unsigned long lastWatered[NUM_POTS];
+
+DHT dhtGh(PIN_DHT_GH, DHT_TYPE);
+DHT dhtTech(PIN_DHT_TECH, DHT_TYPE);
+DHT dhtOut(PIN_DHT_OUT, DHT_TYPE);
+
+static unsigned long tSensors = 0, tAlarms = 0, tClimate = 0, tMix = 0, tComm = 0;
+
+static const uint8_t RELAY_PINS[] = {
+  PIN_R_PUMP_RAIN, PIN_R_PUMP_RETURN, PIN_R_PUMP_IRRIG, PIN_R_PUMP_FRESH,
+  PIN_R_FAN_OUT, PIN_R_FAN_IN, PIN_R_HEAT1, PIN_R_HEAT2, PIN_R_LAMP
+};
+
+// ---------------------------------------------------------------------------
+//  Output arbiter: the ONLY place that touches the relays
+// ---------------------------------------------------------------------------
+void setRelay(uint8_t pin, bool on) {
+  digitalWrite(pin, on ? RELAY_ON : RELAY_OFF);
+}
+
+void applyOutputs() {
+  bool alarm = (sysState == S_ALARM);   // ALARM: pumps, motors and heaters off (page 1)
+
+  setRelay(PIN_R_PUMP_RAIN,   !alarm && mixPumpRain());
+  setRelay(PIN_R_PUMP_FRESH,  !alarm && mixPumpFresh());
+  setRelay(PIN_R_PUMP_IRRIG,  !alarm && irrigPumpOn);
+  setRelay(PIN_R_PUMP_RETURN, !alarm && returnPumpOn);
+
+  setRelay(PIN_R_HEAT1, !alarm && heat1);
+  setRelay(PIN_R_HEAT2, !alarm && heat2);
+
+  bool fans = fansOn();                 // fans keep running in ALARM (cooling must still work)
+  setRelay(PIN_R_FAN_IN,  fans);
+  setRelay(PIN_R_FAN_OUT, fans);
+
+  setRelay(PIN_R_LAMP, lampOn);
+
+  updateLeds();
+}
+
+// ---------------------------------------------------------------------------
+//  Top-level state machine
+// ---------------------------------------------------------------------------
+static void runStateMachine() {
+  switch (sysState) {
+    case S_IDLE:     stateIdle();     break;
+    case S_MOVING:   stateMoving();   break;
+    case S_WATERING: stateWatering(); break;
+    case S_ALARM:    break;           // outputs are forced off, wait for the GUI acknowledge
+  }
+}
+
+// ---------------------------------------------------------------------------
+//  Setup
+// ---------------------------------------------------------------------------
+void setup() {
+  Serial.begin(SERIAL_BAUD);
+
+  // Outputs: set the safe level BEFORE switching to OUTPUT (no relay blip at boot)
+  for (uint8_t i = 0; i < sizeof(RELAY_PINS); i++) {
+    digitalWrite(RELAY_PINS[i], RELAY_OFF);
+    pinMode(RELAY_PINS[i], OUTPUT);
+  }
+  pinMode(PIN_LED_GREEN, OUTPUT);
+  pinMode(PIN_LED_ORANGE, OUTPUT);
+  pinMode(PIN_LED_RED, OUTPUT);
+  pinMode(PIN_FLOAT_RAIN,  INPUT_PULLUP);
+  pinMode(PIN_FLOAT_MIX,   INPUT_PULLUP);
+  pinMode(PIN_FLOAT_CATCH, INPUT_PULLUP);
+  pinMode(PIN_FLOAT_FRESH, INPUT_PULLUP);
+  motionBegin();                       // stepper pins (drivers disabled) and end stops
+
+  dhtGh.begin();
+  dhtTech.begin();
+  dhtOut.begin();
+
+#if !PINS_CONFIRMED
+  Serial.println(F("WARNING,PLACEHOLDER_PINS: config.h pins/polarities are NOT confirmed"));
+#endif
+
+  delay(2000);                         // DHT sensors need ~2 s after power-up
+  readSensors();
+  selfTest();                          // raises SENSOR_FAULT / SENSOR_WARN on failure (continues)
+
+  bool homed = homeAll();              // X axis (line), then head
+  if (!homed) triggerAlarm(AL_AXIS_FAULT, 0);
+
+  sysState = criticalActive() ? S_ALARM : S_IDLE;
+  Serial.println(F("READY"));
+}
+
+// ---------------------------------------------------------------------------
+//  Loop: timer-driven tasks, then the state machine, then the outputs
+// ---------------------------------------------------------------------------
+void loop() {
+  unsigned long now = millis();
+
+  pollSerial();
+
+  if (now - tSensors >= T_SENSORS_MS) { tSensors = now; readSensors(); }
+  if (now - tAlarms  >= T_ALARMS_MS)  { tAlarms  = now; checkAlarms(); }
+  if (now - tClimate >= T_CLIMATE_MS) { tClimate = now; controlClimate(); controlLight(); }
+  if (now - tMix     >= T_MIX_MS)     { tMix     = now; prepareMix(); }
+  if (now - tComm    >= T_COMM_MS)    { tComm    = now; communicate(); }
+
+  runStateMachine();
+  mixUpdate();
+  updateReturnPump();
+  shadeUpdate();
+
+  applyOutputs();
+}
