@@ -1,0 +1,88 @@
+// ============================================================================
+//  Communication with the Raspberry Pi (USB serial, 115200 baud, one line per message)
+//
+//  THIS PROTOCOL IS A PROPOSAL - the project has not defined one yet.
+//
+//  Arduino -> Pi
+//    STATUS,state=IDLE,tGh=22.1,rhGh=55,tTech=24.0,tOut=8.5,lux=40,
+//           soil=40|38|55|60|42|37,lamp=0,heat=0|0,fan=1,shade=0,mix=1,day=1,alarms=0x0000
+//        sent every second
+//    ALARM,<NAME>,<value>              when an alarm is raised
+//    LOG,WATERED,<pot 1..6>,<soil %>   after a successful watering
+//    WARNING,PLACEHOLDER_PINS: ...     at boot while PINS_CONFIRMED is 0
+//    READY                             end of setup()
+//
+//  Pi -> Arduino
+//    ACK         acknowledge alarms (clears them once the value is normal)
+//    DAY,1       the recipe says "day" (lamp control allowed)
+//    DAY,0       the recipe says "night" (lamp off, shade open)
+//    Until the Pi sends DAY,1 the system behaves as night.
+// ============================================================================
+
+const char* alarmName(AlarmCode code);
+
+static const char* const STATE_NAMES[] = { "IDLE", "MOVING", "WATERING", "ALARM" };
+
+static char rxBuf[40];
+static uint8_t rxLen = 0;
+
+static void handleCommand(const char* line) {
+  if (strcmp(line, "ACK") == 0) {
+    guiAck = true;
+  } else if (strncmp(line, "DAY,", 4) == 0) {
+    photoperiodDay = (line[4] == '1');
+  }
+}
+
+// Non-blocking: collect characters until end of line
+void pollSerial() {
+  while (Serial.available() > 0) {
+    char c = (char)Serial.read();
+    if (c == '\n' || c == '\r') {
+      if (rxLen > 0) {
+        rxBuf[rxLen] = 0;
+        handleCommand(rxBuf);
+        rxLen = 0;
+      }
+    } else if (rxLen < sizeof(rxBuf) - 1) {
+      rxBuf[rxLen++] = c;
+    } else {
+      rxLen = 0;                                      // line too long: discard
+    }
+  }
+}
+
+void communicate() {
+  Serial.print(F("STATUS,state="));  Serial.print(STATE_NAMES[sysState]);
+  Serial.print(F(",tGh="));          Serial.print(tempGh, 1);
+  Serial.print(F(",rhGh="));         Serial.print(rhGh, 0);
+  Serial.print(F(",tTech="));        Serial.print(tempTech, 1);
+  Serial.print(F(",tOut="));         Serial.print(tempOut, 1);
+  Serial.print(F(",lux="));          Serial.print(luxPct);
+  Serial.print(F(",soil="));
+  for (uint8_t i = 0; i < NUM_POTS; i++) {
+    Serial.print(soilPct[i]);
+    if (i < NUM_POTS - 1) Serial.print('|');
+  }
+  Serial.print(F(",lamp="));         Serial.print(lampOn ? 1 : 0);
+  Serial.print(F(",heat="));         Serial.print(heat1 ? 1 : 0); Serial.print('|'); Serial.print(heat2 ? 1 : 0);
+  Serial.print(F(",fan="));          Serial.print(fansOn() ? 1 : 0);
+  Serial.print(F(",shade="));        Serial.print(shadeClosed ? 1 : 0);
+  Serial.print(F(",mix="));          Serial.print(floatWet(PIN_FLOAT_MIX) ? 1 : 0);
+  Serial.print(F(",day="));          Serial.print(photoperiodDay ? 1 : 0);
+  Serial.print(F(",alarms=0x"));     Serial.println(alarmMask, HEX);
+}
+
+void sendAlarm(AlarmCode code, float value) {
+  Serial.print(F("ALARM,"));
+  Serial.print(alarmName(code));
+  Serial.print(',');
+  Serial.println(value, 1);
+}
+
+void logWatered(uint8_t pot, int soil) {
+  Serial.print(F("LOG,WATERED,"));
+  Serial.print(pot);
+  Serial.print(',');
+  Serial.println(soil);
+}
