@@ -1,0 +1,78 @@
+// ============================================================================
+//  Sensors: readSensors() every 2 s, selfTest() at boot
+// ============================================================================
+#include <DHT.h>
+
+extern DHT dhtGh;
+extern DHT dhtTech;
+extern DHT dhtOut;
+
+static int readAnalogAvg(uint8_t pin) {          // average of 5 samples (flowchart page 1)
+  long sum = 0;
+  for (uint8_t i = 0; i < 5; i++) sum += analogRead(pin);
+  return (int)(sum / 5);
+}
+
+static int soilRawToPct(int raw) {
+  long p = map(raw, SOIL_RAW_DRY, SOIL_RAW_WET, 0, 100);
+  return (int)constrain(p, 0, 100);
+}
+
+bool floatWet(uint8_t pin) {
+  return digitalRead(pin) == FLOAT_WET_LEVEL;
+}
+
+// Fresh, averaged reading of one soil sensor (used after the soak time)
+int readSoilPct(uint8_t pot) {
+  return soilRawToPct(readAnalogAvg(PIN_SOIL[pot]));
+}
+
+static bool plausible(float t, float h) {
+  return !isnan(t) && !isnan(h) && t > -40.0f && t < 80.0f && h >= 0.0f && h <= 100.0f;
+}
+
+// Read one DHT. Keeps the last good values if the reading fails.
+// (A DHT can only deliver one new value per 2 s, so no averaging here.)
+static bool readDht(DHT& d, float& t, float& h) {
+  float nt = d.readTemperature();
+  float nh = d.readHumidity();
+  if (!plausible(nt, nh)) return false;
+  t = nt;
+  h = nh;
+  return true;
+}
+
+void readSensors() {
+  ghOk   = readDht(dhtGh,   tempGh,   rhGh);
+  techOk = readDht(dhtTech, tempTech, rhTech);
+  outOk  = readDht(dhtOut,  tempOut,  rhOut);
+
+  // Light: may legitimately saturate (night = 0), so it is NOT range-checked
+  int luxRaw = readAnalogAvg(PIN_LUX);
+  luxPct = LUX_INVERTED ? (int)map(luxRaw, 1023, 0, 0, 100) : (int)map(luxRaw, 0, 1023, 0, 100);
+  luxPct = constrain(luxPct, 0, 100);
+
+  allSoilOk = true;
+  for (uint8_t i = 0; i < NUM_POTS; i++) {
+    int raw = readAnalogAvg(PIN_SOIL[i]);
+    soilOk[i]  = (raw >= SOIL_RAW_VALID_MIN && raw <= SOIL_RAW_VALID_MAX);
+    soilPct[i] = soilRawToPct(raw);
+    if (!soilOk[i]) allSoilOk = false;
+  }
+
+  // Flags for the alarm monitors (page 7)
+  vGhOk  = ghOk ? 1.0f : 0.0f;
+  vAuxOk = (techOk && outOk && allSoilOk) ? 1.0f : 0.0f;
+  vWater = (floatWet(PIN_FLOAT_RAIN) || floatWet(PIN_FLOAT_FRESH)) ? 1.0f : 0.0f;
+
+  sensorSeq++;   // lets checkAlarms() count only NEW readings
+}
+
+// Self-test (page 1): does each sensor return a plausible value?
+// A failure raises an alarm but boot continues (homing still runs).
+bool selfTest() {
+  bool ok = true;
+  if (!ghOk) { triggerAlarm(AL_SENSOR_FAULT, 0); ok = false; }
+  if (!techOk || !outOk || !allSoilOk) { triggerAlarm(AL_SENSOR_WARN, 0); ok = false; }
+  return ok;
+}
