@@ -1,0 +1,303 @@
+// ============================================================================
+//  Motion  (flowchart pages 2 and 3)
+//
+//  Robot = one line (A ... position 3) with a rotating head (0..180 deg):
+//    - linear axis: end stop "Back" at point A, end stop "Front" at position 3
+//    - head axis:   end stop "Left" (0 deg) and "Right" (180 deg); 90 deg = centre
+//  Pots sit left/right of the line at 3 stations. To reach a pot the head is
+//  centred, the robot drives to the station, then the head turns left/right.
+//
+//  Zero of every axis is the RELEASED position (5 mm / 3 deg after the end stop).
+//  Homing is the only blocking code (the robot stands still while it runs).
+// ============================================================================
+
+static Axis axLin = {
+  "LIN", PIN_LIN_STEP, PIN_LIN_DIR, PIN_LIN_EN, PIN_ES_BACK, PIN_ES_FRONT, LIN_INVERT_DIR,
+  LIN_STEPS_PER_MM, 0.0f, LIN_MAX_MM, ES_NEAR_TOL_LIN, HOME_BACKOFF_LIN_MM,
+  LIN_STEP_US, HOME_STEP_US, 0, 0, 1, false, false, 0
+};
+
+static Axis axHead = {
+  "HEAD", PIN_HEAD_STEP, PIN_HEAD_DIR, PIN_HEAD_EN, PIN_ES_HEAD_LEFT, PIN_ES_HEAD_RIGHT, HEAD_INVERT_DIR,
+  HEAD_STEPS_PER_DEG, 0.0f, 180.0f, ES_NEAR_TOL_HEAD, HOME_BACKOFF_HEAD_DEG,
+  HEAD_STEP_US, HOME_STEP_US, 0, 0, 1, false, false, 0
+};
+
+static Axis axShade = {
+  "SHADE", PIN_SHADE_STEP, PIN_SHADE_DIR, PIN_SHADE_EN, PIN_ES_SHADE_OPEN, PIN_ES_SHADE_CLOSED, SHADE_INVERT_DIR,
+  SHADE_STEPS_PER_MM, 0.0f, SHADE_TRAVEL_MM, ES_NEAR_TOL_SHADE, HOME_BACKOFF_SHADE_MM,
+  SHADE_STEP_US, HOME_STEP_US, 0, 0, 1, false, false, 0
+};
+
+struct MoveState {
+  MovePhase phase;
+  float     x, angle;
+  uint8_t   lostRetries;
+};
+static MoveState mv = { MP_NONE, 0, 0, 0 };
+
+// ---------------------------------------------------------------------------
+//  Low level axis helpers
+// ---------------------------------------------------------------------------
+static bool esPressed(uint8_t pin) {
+  return pin != NO_PIN && digitalRead(pin) == ENDSTOP_PRESSED;
+}
+
+static void axisEnable(Axis& a, bool on) {
+  digitalWrite(a.pinEn, on ? STEPPER_EN_ACTIVE : !STEPPER_EN_ACTIVE);
+  a.enabled = on;
+}
+
+static void axisSetDir(Axis& a, int8_t dir) {
+  a.dir = dir;
+  bool positive = (dir > 0);
+  if (a.invertDir) positive = !positive;
+  digitalWrite(a.pinDir, positive ? HIGH : LOW);
+}
+
+static void axisPulse(Axis& a) {
+  digitalWrite(a.pinStep, HIGH);
+  delayMicroseconds(STEP_PULSE_US);
+  digitalWrite(a.pinStep, LOW);
+}
+
+static float axisUnits(const Axis& a) {
+  return a.minUnits + (float)a.pos / a.stepsPerUnit;
+}
+
+static long axisMaxSteps(const Axis& a) {
+  return lround((a.maxUnits - a.minUnits) * a.stepsPerUnit);
+}
+
+// Start a non-blocking move to targetUnits (mm or degrees)
+static bool axisStart(Axis& a, float targetUnits) {
+  if (targetUnits < a.minUnits - 0.01f || targetUnits > a.maxUnits + 0.01f) return false;
+  long targetSteps = lround((targetUnits - a.minUnits) * a.stepsPerUnit);
+  long diff = targetSteps - a.pos;
+  a.remaining = labs(diff);
+  if (a.remaining == 0) return true;
+  axisSetDir(a, diff > 0 ? 1 : -1);
+  axisEnable(a, true);
+  a.lastStepUs = micros();
+  return true;
+}
+
+// One step per call when STEP interval has elapsed ("other tasks keep running")
+static AxisResult axisUpdate(Axis& a) {
+  if (a.remaining <= 0) {
+    axisEnable(a, false);
+    return AX_DONE;
+  }
+  unsigned long nowUs = micros();
+  if (nowUs - a.lastStepUs < a.stepUs) return AX_BUSY;
+  a.lastStepUs = nowUs;
+
+  // End switch in the direction of travel
+  bool hitMin = (a.dir < 0) && esPressed(a.pinEsMin);
+  bool hitMax = (a.dir > 0) && esPressed(a.pinEsMax);
+  if (hitMin || hitMax) {
+    float u = axisUnits(a);
+    bool nearEnd = hitMin ? (u <= a.minUnits + a.nearTol) : (u >= a.maxUnits - a.nearTol);
+    a.remaining = 0;
+    axisEnable(a, false);
+    if (!nearEnd) return AX_LOST;                 // switch pressed where it should not be: steps were lost
+    // Arrived at the limit: re-sync the position to the known switch position
+    a.pos = hitMin ? -lround(a.backoffUnits * a.stepsPerUnit) : axisMaxSteps(a);
+    return AX_DONE;
+  }
+
+  axisPulse(a);
+  a.pos += a.dir;
+  a.remaining--;
+  if (a.remaining == 0) {
+    axisEnable(a, false);
+    return AX_DONE;
+  }
+  return AX_BUSY;
+}
+
+// Blocking homing: drive to the min end stop slowly, back off, define zero
+static bool axisHome(Axis& a) {
+  long maxSteps = lround((a.maxUnits - a.minUnits) * a.stepsPerUnit * 1.2f) + 1;   // MAX_STEPS
+  axisEnable(a, true);
+  axisSetDir(a, -1);
+  long count = 0;
+  while (!esPressed(a.pinEsMin)) {
+    if (++count > maxSteps) {                     // axis blocked or switch broken
+      axisEnable(a, false);
+      a.homed = false;
+      return false;
+    }
+    axisPulse(a);
+    delayMicroseconds(a.homeUs);
+  }
+  axisSetDir(a, +1);
+  long back = lround(a.backoffUnits * a.stepsPerUnit);
+  for (long i = 0; i < back; i++) {               // reverse so the switch is released
+    axisPulse(a);
+    delayMicroseconds(a.homeUs);
+  }
+  axisEnable(a, false);
+  if (esPressed(a.pinEsMin)) {                    // still pressed after backing off: switch stuck
+    a.homed = false;
+    return false;
+  }
+  a.pos = 0;
+  a.remaining = 0;
+  a.homed = true;
+  return true;
+}
+
+// Blocking move, used only right after homing
+static bool axisMoveBlocking(Axis& a, float targetUnits) {
+  if (!axisStart(a, targetUnits)) return false;
+  AxisResult r;
+  while ((r = axisUpdate(a)) == AX_BUSY) { }
+  return r == AX_DONE;
+}
+
+// ---------------------------------------------------------------------------
+//  Public: init, homing, move
+// ---------------------------------------------------------------------------
+void motionBegin() {
+  Axis* axes[] = { &axLin, &axHead, &axShade };
+  for (uint8_t i = 0; i < 3; i++) {
+    Axis& a = *axes[i];
+    digitalWrite(a.pinEn, !STEPPER_EN_ACTIVE);    // driver disabled before it becomes an output
+    pinMode(a.pinEn, OUTPUT);
+    pinMode(a.pinStep, OUTPUT);
+    pinMode(a.pinDir, OUTPUT);
+    digitalWrite(a.pinStep, LOW);
+    pinMode(a.pinEsMin, INPUT_PULLUP);
+    pinMode(a.pinEsMax, INPUT_PULLUP);
+  }
+}
+
+// homing(): linear axis first, then the head, then the head to the centre
+bool homeAll() {
+  mv.phase = MP_NONE;
+  bool ok = axisHome(axLin) && axisHome(axHead) && axisMoveBlocking(axHead, HEAD_CENTER_DEG);
+  if (!ok) {
+    axLin.homed = false;
+    axHead.homed = false;
+  }
+  return ok;
+}
+
+void motionAbort() {
+  axisEnable(axLin, false);
+  axisEnable(axHead, false);
+  axLin.remaining = 0;
+  axHead.remaining = 0;
+  axLin.homed = false;                // position can no longer be trusted
+  axHead.homed = false;
+  mv.phase = MP_NONE;
+}
+
+// Choose the first phase for the current move: head to centre if the robot has to travel
+static void moveBegin() {
+  if (fabs(axisUnits(axLin) - mv.x) > 0.5f) {
+    mv.phase = MP_HEAD_CENTER;
+    axisStart(axHead, HEAD_CENTER_DEG);
+  } else {
+    mv.phase = MP_HEAD_TARGET;
+    axisStart(axHead, mv.angle);
+  }
+}
+
+// moveTo(x, angle): validate, home first if needed, then start (non-blocking)
+bool moveStart(float xMm, float angleDeg) {
+  if (!axLin.homed || !axHead.homed) {            // "Run homing() first"
+    if (!homeAll()) {
+      triggerAlarm(AL_AXIS_FAULT, 0);
+      return false;
+    }
+  }
+  if (xMm < 0.0f || xMm > LIN_MAX_MM || angleDeg < 0.0f || angleDeg > 180.0f) return false;   // reject target
+  mv.x = xMm;
+  mv.angle = angleDeg;
+  mv.lostRetries = 0;
+  moveBegin();
+  return true;
+}
+
+// moveUpdate(): called on every loop()
+MoveResult moveUpdate() {
+  if (mv.phase == MP_NONE) return MV_DONE;
+  if (sysState == S_ALARM) {                      // alarm / emergency stop: disable, keep nothing
+    motionAbort();
+    return MV_FAILED;
+  }
+
+  Axis& a = (mv.phase == MP_LINEAR) ? axLin : axHead;
+  AxisResult r = axisUpdate(a);
+  if (r == AX_BUSY) return MV_BUSY;
+
+  if (r == AX_LOST) {                             // steps lost: home again once, then alarm
+    axLin.homed = false;
+    axHead.homed = false;
+    if (mv.lostRetries >= 1 || !homeAll()) {
+      motionAbort();
+      triggerAlarm(AL_AXIS_FAULT, 1);
+      return MV_FAILED;
+    }
+    mv.lostRetries++;
+    moveBegin();
+    return MV_BUSY;
+  }
+
+  // AX_DONE: next phase
+  switch (mv.phase) {
+    case MP_HEAD_CENTER:
+      mv.phase = MP_LINEAR;
+      axisStart(axLin, mv.x);
+      return MV_BUSY;
+    case MP_LINEAR:
+      mv.phase = MP_HEAD_TARGET;
+      axisStart(axHead, mv.angle);
+      return MV_BUSY;
+    default:
+      mv.phase = MP_NONE;
+      return MV_DONE;
+  }
+}
+
+// ---------------------------------------------------------------------------
+//  Shade motor (open = min end stop, closed = max end stop), non-blocking
+// ---------------------------------------------------------------------------
+static bool shadeOk = false;
+static bool shadeMoving = false;
+static bool shadeTargetClosed = false;
+
+void shadeUpdate() {
+  if (!HAS_SHADE) return;
+
+  if (!shadeOk) {
+    // Boot, or retry after the GUI acknowledged SHADE_FAULT (homing is blocking, once)
+    if (alarmActive(AL_SHADE_FAULT)) return;
+    shadeOk = axisHome(axShade);
+    shadeClosed = false;
+    if (!shadeOk) triggerAlarm(AL_SHADE_FAULT, 0);
+    return;
+  }
+
+  if (!shadeMoving) {
+    if (shadeWantClosed != shadeClosed) {
+      shadeTargetClosed = shadeWantClosed;
+      axisStart(axShade, shadeTargetClosed ? axShade.maxUnits : axShade.minUnits);
+      shadeMoving = true;
+    }
+    return;
+  }
+
+  AxisResult r = axisUpdate(axShade);
+  if (r == AX_BUSY) return;
+  shadeMoving = false;
+  if (r == AX_DONE) {
+    shadeClosed = shadeTargetClosed;
+  } else {                                        // lost steps: home again after acknowledge
+    shadeOk = false;
+    axShade.homed = false;
+    triggerAlarm(AL_SHADE_FAULT, 1);
+  }
+}
