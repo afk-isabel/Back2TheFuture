@@ -1,0 +1,88 @@
+// ============================================================================
+//  Climate and light  (flowchart page 6), called every 5 s
+//
+//  These functions only set what is WANTED (heatReq, coolReq, lampOn, ...).
+//  The relays are switched in applyOutputs().
+// ============================================================================
+
+static unsigned long ventUntil = 0;         // fans run until this time
+static unsigned long humVentUntil = 0;      // part of the above caused by humidity (blocks watering)
+static unsigned long lastAirExchange = 0;
+static unsigned long lastShadeChange = 0;
+
+// Non-blocking ventilate(): just extends the "fans on until" time
+void ventilate(unsigned long ms, bool forHumidity) {
+  unsigned long until = millis() + ms;
+  if (!timeBefore(ventUntil) || (long)(until - ventUntil) > 0) ventUntil = until;
+  if (forHumidity && (!timeBefore(humVentUntil) || (long)(until - humVentUntil) > 0)) humVentUntil = until;
+}
+
+bool humidityVentActive() {
+  return timeBefore(humVentUntil);
+}
+
+bool fansOn() {
+  return coolReq || timeBefore(ventUntil);
+}
+
+// The shade must not flip-flop: closing it lowers the light value, which would
+// immediately ask for opening again. So changes are rate-limited (not at night).
+static void requestShade(bool closed, bool force) {
+  if (closed == shadeWantClosed) return;
+  if (!force && millis() - lastShadeChange < SHADE_MIN_DWELL_MS) return;
+  shadeWantClosed = closed;
+  lastShadeChange = millis();
+}
+
+void controlClimate() {
+  unsigned long now = millis();
+
+  // ---- Temperature (with hysteresis; inside the band the last state is kept) ----
+  if (!ghOk) {
+    heatReq = false;                        // no trusted reading: do not heat blindly
+    coolReq = false;
+  } else if (tempGh < T_MIN) {
+    heatReq = true;                         // heated fan on, ventilator off
+    coolReq = false;
+  } else if (tempGh > T_MAX) {
+    heatReq = false;                        // heater off, ventilator on, shade closed if light is high
+    coolReq = true;
+    if (luxPct > LIGHT_MAX) requestShade(true, false);
+  } else {
+    if (heatReq && tempGh >= T_MIN + T_HYST) heatReq = false;
+    if (coolReq && tempGh <= T_MAX - T_HYST) coolReq = false;
+  }
+
+  heat1 = heatReq;
+  if (heatReq) {
+    if (tempGh < T_MIN - T_STAGE2_DELTA) heat2 = true;
+    else if (tempGh > T_MIN - T_STAGE2_DELTA + T_HYST) heat2 = false;
+  } else {
+    heat2 = false;
+  }
+
+  // ---- Humidity: ventilate against mold; no watering at the same time ----
+  if (ghOk && rhGh > RH_MAX) ventilate(VENT_HUMIDITY_MS, true);
+
+  // ---- Air exchange every 30 min (replaces the missing CO2 sensor) ----
+  if (now - lastAirExchange >= AIR_EXCHANGE_EVERY_MS) {
+    lastAirExchange = now;
+    ventilate(AIR_EXCHANGE_MS, false);
+  }
+}
+
+void controlLight() {
+  if (!photoperiodDay) {                    // night in the recipe: lamp off, shade open
+    lampOn = false;
+    requestShade(false, true);
+    return;
+  }
+  if (luxPct < LIGHT_MIN) {                 // too dark: lamp on, shade open
+    lampOn = true;
+    requestShade(false, false);
+  } else if (luxPct > LIGHT_MAX) {          // too bright: lamp off, shade closed
+    lampOn = false;
+    requestShade(true, false);
+  }
+  // in range: keep lamp and shade as they are
+}
