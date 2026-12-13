@@ -1,0 +1,232 @@
+// ============================================================================
+//  Watering  (flowchart pages 4 and 5)
+//
+//  Top-level states used here:
+//    S_IDLE      pick the driest pot below its threshold
+//    S_MOVING    wait for the mix basin (SV_WAIT_MIX), drive to the pot (SV_MOVE)
+//    S_WATERING  pump (SV_PUMP), soak and re-measure (SV_SOAK), drive home (SV_RETURN)
+//
+//  Pot numbering: pot index 0..5 -> station = index / 2, side = left if even, right if odd.
+//
+//  Mix basin: there is only ONE float switch (assumed = MIN level). "Wet" means
+//  "enough water to irrigate". See config.h for the top-up time after it trips.
+// ============================================================================
+
+static unsigned long potBlockedUntil[NUM_POTS];
+static unsigned long mixTimer = 0;
+static unsigned long returnStart = 0;
+static unsigned long returnStopped = 0;
+
+// ---------------------------------------------------------------------------
+//  Mix basin (prepareMix, page 5)
+//  There is no nutrient tank/pump in the schematic, so that part is left out.
+// ---------------------------------------------------------------------------
+bool mixPumpRain()  { return mixState != MX_IDLE && mixSource == SRC_RAIN; }
+bool mixPumpFresh() { return mixState != MX_IDLE && mixSource == SRC_FRESH; }
+
+void mixAbort() { mixState = MX_IDLE; }
+
+// Called every 10 s and on demand. Starts a fill if the mix basin is low.
+void prepareMix() {
+  if (sysState == S_ALARM || mixState != MX_IDLE) return;
+  if (floatWet(PIN_FLOAT_MIX)) return;               // level OK, mixReady
+  if (floatWet(PIN_FLOAT_RAIN))       mixSource = SRC_RAIN;     // rain water first
+  else if (floatWet(PIN_FLOAT_FRESH)) mixSource = SRC_FRESH;    // fresh water as fallback
+  else return;                                        // both empty: WATER_LOW is raised by the alarm monitor
+  mixState = MX_FILL;
+  mixTimer = millis();
+}
+
+void mixUpdate() {
+  if (mixState == MX_IDLE) return;
+  if (sysState == S_ALARM) { mixState = MX_IDLE; return; }
+
+  // Source ran dry while filling: switch to the other one or give up
+  uint8_t srcPin = (mixSource == SRC_RAIN) ? PIN_FLOAT_RAIN : PIN_FLOAT_FRESH;
+  if (!floatWet(srcPin)) {
+    uint8_t otherPin = (mixSource == SRC_RAIN) ? PIN_FLOAT_FRESH : PIN_FLOAT_RAIN;
+    if (floatWet(otherPin)) mixSource = (mixSource == SRC_RAIN) ? SRC_FRESH : SRC_RAIN;
+    else { mixState = MX_IDLE; return; }
+  }
+
+  unsigned long now = millis();
+  if (mixState == MX_FILL) {
+    if (floatWet(PIN_FLOAT_MIX)) {
+      mixState = MX_TOPUP;                            // MIN level reached, add a working volume
+      mixTimer = now;
+    } else if (now - mixTimer >= MIX_FILL_TIMEOUT_MS) {
+      mixState = MX_IDLE;                             // target not reached in time
+      triggerAlarm(AL_PUMP_FAULT, 1);
+    }
+  } else if (mixState == MX_TOPUP) {
+    if (now - mixTimer >= MIX_TOPUP_MS) mixState = MX_IDLE;   // mixReady
+  }
+}
+
+// ---------------------------------------------------------------------------
+//  Return pump: catch basin -> mix basin
+//  WARNING: with one float switch in the mix basin there is no overflow
+//  protection. Add a MAX float or a volume limit before running unattended.
+// ---------------------------------------------------------------------------
+void returnPumpAbort() { returnPumpOn = false; }
+
+void updateReturnPump() {
+  if (sysState == S_ALARM) { returnPumpOn = false; return; }
+  unsigned long now = millis();
+  if (!returnPumpOn) {
+    if (floatWet(PIN_FLOAT_CATCH) && now - returnStopped >= RETURN_MIN_OFF_MS) {
+      returnPumpOn = true;
+      returnStart = now;
+    }
+  } else {
+    if (!floatWet(PIN_FLOAT_CATCH)) {
+      returnPumpOn = false;
+      returnStopped = now;
+    } else if (now - returnStart >= RETURN_TIMEOUT_MS) {
+      returnPumpOn = false;
+      returnStopped = now;
+      triggerAlarm(AL_PUMP_FAULT, 2);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+//  servicePot(i)  (page 4)
+// ---------------------------------------------------------------------------
+static bool mixLevelOk() {
+  return floatWet(PIN_FLOAT_MIX) && mixState == MX_IDLE;
+}
+
+static int pickPot() {                                // the driest pot below its threshold
+  int best = -1, bestVal = 101;
+  for (uint8_t i = 0; i < NUM_POTS; i++) {
+    if (!soilOk[i] || timeBefore(potBlockedUntil[i])) continue;
+    if (soilPct[i] < SOIL_THRESHOLD[i] && soilPct[i] < bestVal) { best = i; bestVal = soilPct[i]; }
+  }
+  return best;
+}
+
+void serviceReset() {                                 // used when a critical alarm interrupts
+  irrigPumpOn = false;
+  svc.step = SV_NONE;
+}
+
+static void serviceEnd(bool blockPot) {               // back to IDLE (never overrides ALARM)
+  irrigPumpOn = false;
+  if (blockPot) potBlockedUntil[svc.pot] = millis() + POT_BLOCK_MS;
+  svc.step = SV_NONE;
+  if (sysState != S_ALARM) sysState = S_IDLE;
+}
+
+static void serviceGoHome() {                         // moveTo(home), then IDLE
+  irrigPumpOn = false;
+  if (moveStart(0.0f, HEAD_CENTER_DEG)) {
+    svc.step = SV_RETURN;
+    sysState = S_WATERING;
+  } else {
+    serviceEnd(false);
+  }
+}
+
+static void pumpStart() {                             // pumpWater(dose[i] ms)
+  unsigned long now = millis();
+  irrigPumpOn = true;
+  svc.t = now;
+  svc.lastCheck = now;
+  svc.dryCount = 0;
+  svc.step = SV_PUMP;
+  sysState = S_WATERING;
+}
+
+void stateIdle() {
+  if (humidityVentActive()) return;                   // no watering while venting against mold
+  int pot = pickPot();
+  if (pot < 0) return;
+  svc.pot = pot;
+  svc.tries = 0;
+  svc.step = SV_WAIT_MIX;
+  sysState = S_MOVING;
+}
+
+void stateMoving() {
+  switch (svc.step) {
+    case SV_WAIT_MIX:
+      if (mixLevelOk()) {
+        float x = POT_STATION_X[svc.pot / 2];
+        float angle = (svc.pot % 2 == 0) ? HEAD_LEFT_DEG : HEAD_RIGHT_DEG;
+        if (moveStart(x, angle)) svc.step = SV_MOVE;
+        else serviceEnd(true);
+      } else if (mixState == MX_IDLE) {
+        prepareMix();                                 // start a fill
+        if (mixState == MX_IDLE) serviceEnd(true);    // nothing to fill from: abort, try later
+      }
+      break;                                          // else: fill in progress, keep waiting
+
+    case SV_MOVE: {
+      MoveResult r = moveUpdate();
+      if (r == MV_DONE) {
+        svc.tries = 0;
+        pumpStart();
+      } else if (r == MV_FAILED) {
+        serviceEnd(true);                             // alarm already raised by the motion code
+      }
+      break;
+    }
+
+    default:
+      serviceEnd(false);
+      break;
+  }
+}
+
+void stateWatering() {
+  unsigned long now = millis();
+
+  switch (svc.step) {
+    case SV_PUMP:
+      // Check the mix level every 100 ms (3 dry readings in a row = empty, ignores sloshing)
+      if (now - svc.lastCheck >= 100) {
+        svc.lastCheck = now;
+        if (!floatWet(PIN_FLOAT_MIX)) svc.dryCount++;
+        else svc.dryCount = 0;
+      }
+      if (svc.dryCount >= 3) {
+        irrigPumpOn = false;
+        triggerAlarm(AL_MIX_EMPTY, svc.pot + 1);
+        serviceGoHome();
+      } else if (now - svc.t >= POT_DOSE_MS[svc.pot]) {
+        irrigPumpOn = false;
+        svc.t = now;
+        svc.step = SV_SOAK;
+      }
+      break;
+
+    case SV_SOAK:
+      if (now - svc.t >= SOAK_MS) {
+        int v = readSoilPct(svc.pot);                 // re-read soil sensor i
+        if (v > SOIL_THRESHOLD[svc.pot]) {
+          lastWatered[svc.pot] = now;
+          logWatered(svc.pot + 1, v);
+          serviceGoHome();
+        } else if (svc.tries < MAX_PUMP_TRIES) {
+          svc.tries++;
+          pumpStart();
+        } else {
+          triggerAlarm(AL_POT_NOT_RESPONDING, svc.pot + 1);
+          potBlockedUntil[svc.pot] = now + POT_BLOCK_MS;   // do not pick this pot again right away
+          serviceGoHome();
+        }
+      }
+      break;
+
+    case SV_RETURN: {
+      MoveResult r = moveUpdate();
+      if (r != MV_BUSY) serviceEnd(false);            // home reached (or failed, alarm raised) -> IDLE
+      break;
+    }
+
+    default:
+      serviceEnd(false);
+      break;
+  }
+}
